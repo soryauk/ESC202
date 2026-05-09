@@ -261,6 +261,11 @@ class RewardsCfg:
     # -- optional penalties
     flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=0.0)
     dof_pos_limits = RewTerm(func=mdp.joint_pos_limits, weight=0.0)
+    feet_biped_balance_air_time: RewTerm | None = None # ESC202
+    balance_trick_penalty: RewTerm | None = None # ESC202
+    balance_trick_tilt_reward: RewTerm | None = None # ESC202
+    front_feet_height: RewTerm | None = None # ESC202
+    rear_feet_hop: RewTerm | None = None # ESC202
 
 
 @configclass

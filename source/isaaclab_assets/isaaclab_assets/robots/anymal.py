@@ -33,9 +33,9 @@ from isaaclab_assets.sensors.velodyne import VELODYNE_VLP_16_RAYCASTER_CFG
 
 ANYDRIVE_3_SIMPLE_ACTUATOR_CFG = DCMotorCfg(
     joint_names_expr=[".*HAA", ".*HFE", ".*KFE"],
-    saturation_effort=120.0,
-    effort_limit=80.0,
-    velocity_limit=7.5,
+    saturation_effort=180.0,
+    effort_limit=160.0,
+    velocity_limit=10.0,
     stiffness={".*": 40.0},
     damping={".*": 5.0},
 )
@@ -154,7 +154,7 @@ ANYMAL_D_CFG = ArticulationCfg(
             ".*H_KFE": 0.8,  # both hind KFE
         },
     ),
-    actuators={"legs": ANYDRIVE_3_LSTM_ACTUATOR_CFG},
+    actuators={"legs": ANYDRIVE_3_SIMPLE_ACTUATOR_CFG},
     soft_joint_pos_limit_factor=0.95,
 )
 """Configuration of ANYmal-D robot using actuator-net.

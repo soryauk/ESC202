@@ -45,6 +45,109 @@ def feet_air_time(
     reward *= torch.norm(env.command_manager.get_command(command_name)[:, :2], dim=1) > 0.1
     return reward
 
+def feet_biped_balance_air_time(
+    env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
+    """Reward long steps taken by the feet using L2-kernel.
+
+    This function rewards the agent for taking steps that are longer than a threshold. This helps ensure
+    that the robot lifts its feet off the ground and takes steps. The reward is computed as the sum of
+    the time for which the feet are in the air.
+
+    If the commands are small (i.e. the agent is not supposed to take a step), then the reward is zero.
+    """
+    # extract the used quantities (to enable type-hinting)
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    # compute the reward
+    is_contact_mask = contact_sensor.compute_first_contact(env.step_dt)[:, sensor_cfg.body_ids] > 0.0 # shape (num_envs, num_feet)
+    is_contact_mask_more_than_two_feet = is_contact_mask.sum(dim=1) > 2 # shape (num_envs,)
+   
+    # no reward for zero command
+    reward = is_contact_mask_more_than_two_feet
+    return reward
+
+def balance_trick_penalty(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+    knee_sensor_cfg: SceneEntityCfg | None = None,
+    knee_contact_penalty: float = 1.0,
+    leg_switch_penalty: float = 1.0,
+) -> torch.Tensor:
+    """Penalize foot contact patterns that are not a valid hind-two-foot biped balance.
+
+    Reward levels (before weight multiplication):
+      -1.0: exactly LH+RH in contact     (perfect — positive signal)
+       0.5: exactly two feet, wrong pair  (wrong combo)
+       1.0: exactly one foot in contact
+       1.5: three feet in contact
+       2.0: four feet or no contact
+      +knee_contact_penalty per knee touching the ground
+      +leg_switch_penalty  once on the step any foot first lifts off
+    """
+    contact_sensor = env.scene.sensors[sensor_cfg.name]
+    assert isinstance(contact_sensor, ContactSensor)
+    assert sensor_cfg.body_ids is not None
+    contact = contact_sensor.data.net_forces_w[:, sensor_cfg.body_ids, :].norm(dim=-1) > 1.0
+
+    # body_ids order follows alphabetical match of ".*FOOT": LF=0, LH=1, RF=2, RH=3
+    lh = contact[:, 1]
+    rh = contact[:, 3]
+
+    num_contact = contact.sum(dim=1).float()
+    two_feet    = num_contact == 2
+    perfect     = two_feet & lh & rh
+
+    penalty = torch.full_like(num_contact, 2.0)
+    penalty[num_contact == 3]    = 1.5
+    penalty[num_contact == 1]    = 1.0
+    penalty[two_feet & ~perfect] = 0.5
+    penalty[perfect]             = -1.0
+
+    if knee_sensor_cfg is not None and knee_sensor_cfg.body_ids is not None:
+        knee_body_ids = knee_sensor_cfg.body_ids
+        knee_sensor = env.scene.sensors[knee_sensor_cfg.name]
+        if isinstance(knee_sensor, ContactSensor):
+            knee_contact = knee_sensor.data.net_forces_w[:, knee_body_ids, :].norm(dim=-1) > 1.0
+            penalty += knee_contact.sum(dim=1).float() * knee_contact_penalty
+
+    air_time = contact_sensor.data.current_air_time[:, sensor_cfg.body_ids]
+    just_lifted = ~contact & (air_time < env.step_dt)
+    penalty += just_lifted.any(dim=1).float() * leg_switch_penalty
+
+    return penalty
+
+
+def balance_trick_tilt_reward(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    flatness_penalty: float = 1.0,
+    upright_stance_reward: float = 1.0,
+) -> torch.Tensor:
+    """Reward upright biped posture on the correct two feet.
+
+    Reward levels (before weight multiplication):
+      +(1-flatness) * upright_stance_reward * perfect  bonus for being upright on correct two feet
+      -flatness * flatness_penalty                     penalty for staying flat
+    """
+    contact_sensor = env.scene.sensors[sensor_cfg.name]
+    assert isinstance(contact_sensor, ContactSensor)
+    assert sensor_cfg.body_ids is not None
+    contact = contact_sensor.data.net_forces_w[:, sensor_cfg.body_ids, :].norm(dim=-1) > 1.0
+
+    # body_ids order follows alphabetical match of ".*FOOT": LF=0, LH=1, RF=2, RH=3
+    lh = contact[:, 1]
+    rh = contact[:, 3]
+
+    num_contact = contact.sum(dim=1).float()
+    perfect  = (num_contact == 2) & lh & rh
+
+    # flatness: 1.0 when body is horizontal (quadruped stance), 0.0 when vertical (biped upright).
+    asset = env.scene[asset_cfg.name]
+    flatness = asset.data.projected_gravity_b[:, 2].abs()
+
+    reward = (1.0 - flatness) * upright_stance_reward * perfect.float()
+    reward -= flatness * flatness_penalty
+    return reward
 
 def feet_air_time_positive_biped(env, command_name: str, threshold: float, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     """Reward long steps taken by the feet for bipeds.
@@ -117,3 +220,69 @@ def stand_still_joint_deviation_l1(
     command = env.command_manager.get_command(command_name)
     # Penalize motion when command is nearly zero.
     return mdp.joint_deviation_l1(env, asset_cfg) * (torch.norm(command[:, :2], dim=1) < command_threshold)
+
+
+def rear_feet_hop(
+    env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, threshold: float
+) -> torch.Tensor:
+    """Reward rear feet for hopping by accumulating air time before each ground contact.
+
+    On each step where a rear foot makes first contact with the ground, it receives
+    (last_air_time - threshold). Longer hops above the threshold yield higher reward.
+    Pass sensor_cfg with body_names matching only the rear/hind feet (e.g. '.*H_FOOT').
+    """
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    first_contact = contact_sensor.compute_first_contact(env.step_dt)[:, sensor_cfg.body_ids]
+    last_air_time = contact_sensor.data.last_air_time[:, sensor_cfg.body_ids]
+    return torch.sum((last_air_time - threshold) * first_contact, dim=1)
+
+
+    """Penalize foot contact patterns that are not a valid two-foot biped balance.
+
+    Reward levels (before weight multiplication):
+      -1.0: exactly two feet, non-diagonal pair  (perfect — positive signal)
+       0.5: exactly two feet, diagonal pair       (wrong combo)
+       1.0: exactly one foot in contact
+       1.5: three feet in contact
+       2.0: four feet or no contact
+      +knee_contact_penalty per knee touching the ground (added on top)
+    """
+
+# ESC202 balance trick penalty function
+"""def balance_trick_penalty(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+    knee_sensor_cfg: SceneEntityCfg | None = None,
+    knee_contact_penalty: float = 1.0,
+) -> torch.Tensor:
+
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    # 1.0 N threshold: detects any contact vs. fully airborne
+    contact = contact_sensor.data.net_forces_w[:, sensor_cfg.body_ids, :].norm(dim=-1) > 1.0
+
+    # body_ids order follows alphabetical match of ".*FOOT": LF, LH, RF, RH
+    lf = contact[:, 0]
+    lh = contact[:, 1]
+    rf = contact[:, 2]
+    rh = contact[:, 3]
+
+    num_contact = contact.sum(dim=1).float()
+    diagonal    = (lf & rh) | (lh & rf)
+    two_feet    = num_contact == 2
+    perfect     = two_feet & ~diagonal
+
+    penalty = torch.full_like(num_contact, 2.0)   # default: worst case
+    penalty[num_contact == 3]    = 1.5
+    penalty[num_contact == 1]    = 1.0
+    penalty[two_feet & diagonal] = 0.5
+    penalty[perfect]             = -1.0            # positive reward
+
+    if knee_sensor_cfg is not None and knee_sensor_cfg.body_ids is not None:
+        knee_body_ids = knee_sensor_cfg.body_ids
+        knee_sensor = env.scene.sensors[knee_sensor_cfg.name]
+        if isinstance(knee_sensor, ContactSensor):
+            knee_contact = knee_sensor.data.net_forces_w[:, knee_body_ids, :].norm(dim=-1) > 1.0
+            penalty += knee_contact.sum(dim=1).float() * knee_contact_penalty
+
+    return penalty
+"""
