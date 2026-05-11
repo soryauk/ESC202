@@ -16,6 +16,7 @@ from isaaclab_tasks.manager_based.locomotion.velocity.mdp.rewards import (  # ES
     balance_trick_penalty,
     limb_contact_penalty,
     balance_trick_tilt_reward,
+    balance_trick_flat_penalty,
     rear_feet_hop,
     track_biped_lin_vel_exp,
     track_biped_ang_vel_exp,
@@ -64,7 +65,14 @@ class AnymalDFlatBipedBalanceEnvCfg(AnymalDRoughEnvCfg):
             func=balance_trick_tilt_reward,
             weight=1.0,
             params={
-                "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*FOOT"),
+                "asset_cfg": SceneEntityCfg("robot"),
+            },
+        )
+
+        self.rewards.balance_trick_flat_penalty = RewTerm(
+            func=balance_trick_flat_penalty,
+            weight=-1.0,
+            params={
                 "asset_cfg": SceneEntityCfg("robot"),
             },
         )

@@ -66,20 +66,21 @@ def feet_biped_balance_air_time(
     return reward
 
 
-def balance_trick_penalty( # change so it's only above or under 0 cannot be minus and plus
+def balance_trick_penalty(
     env: ManagerBasedRLEnv,
     sensor_cfg: SceneEntityCfg,
 ) -> torch.Tensor:
     """Penalize foot contact patterns that are not a valid hind-two-foot biped balance.
 
-    Reward levels (before weight multiplication):
-      -1.0: exactly LH+RH in contact     (perfect — positive signal)
-       0.5: exactly two feet, wrong pair  (wrong combo)
-       1.0: exactly one foot in contact
-       1.5: three feet in contact
-       2.0: four feet or no contact
+    Returns values in [0.0, 2.0] — apply with a negative weight externally.
+
+      0.0: exactly LH+RH in contact      (perfect)
+      0.5: exactly two feet, wrong pair  (wrong combo)
+      1.0: exactly one foot in contact
+      1.5: three feet in contact
+      2.0: four feet or no contact
     """
-    
+
     contact_sensor = env.scene.sensors[sensor_cfg.name]
     assert isinstance(contact_sensor, ContactSensor)
     body_ids = sensor_cfg.body_ids
@@ -98,7 +99,7 @@ def balance_trick_penalty( # change so it's only above or under 0 cannot be minu
     penalty[num_contact == 3]    = 1.5
     penalty[num_contact == 1]    = 1.0
     penalty[two_feet & ~perfect] = 0.5
-    penalty[perfect]             = -1.0
+    penalty[perfect]             = 0.0
 
     return penalty
 
@@ -153,36 +154,33 @@ def limb_contact_penalty(
 
 def balance_trick_tilt_reward(
     env: ManagerBasedRLEnv,
-    sensor_cfg: SceneEntityCfg,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-    flatness_penalty: float = 1.0,
     upright_stance_reward: float = 1.0,
 ) -> torch.Tensor:
-    """Reward upright biped posture on the correct two feet.
+    """Reward upright orientation. Returns values in [0.0, 1.0] — apply with a positive weight.
 
-    Reward levels (before weight multiplication):
-      +(1-flatness) * upright_stance_reward * perfect  bonus for being upright on correct two feet
-      -flatness * flatness_penalty                     penalty for staying flat
+    Uprightness is measured by how much gravity aligns with the body X axis:
+    when the body is pitched 90° (biped upright) gravity points along body X,
+    so |projected_gravity_b.x| ≈ 1; when the body is horizontal it ≈ 0.
     """
-    contact_sensor = env.scene.sensors[sensor_cfg.name]
-    assert isinstance(contact_sensor, ContactSensor)
-    assert sensor_cfg.body_ids is not None
-    contact = contact_sensor.data.net_forces_w[:, sensor_cfg.body_ids, :].norm(dim=-1) > 1.0
-
-    # body_ids order follows alphabetical match of ".*FOOT": LF=0, LH=1, RF=2, RH=3
-    lh = contact[:, 1]
-    rh = contact[:, 3]
-
-    num_contact = contact.sum(dim=1).float()
-    perfect  = (num_contact == 2) & lh & rh
-
-    # flatness: 1.0 when body is horizontal (quadruped stance), 0.0 when vertical (biped upright).
     asset = env.scene[asset_cfg.name]
-    flatness = asset.data.projected_gravity_b[:, 2].abs()
+    uprightness = asset.data.projected_gravity_b[:, 0].abs()
+    return uprightness * upright_stance_reward
 
-    reward = (1.0 - flatness) * upright_stance_reward * perfect.float()
-    reward -= flatness * flatness_penalty
-    return reward
+
+def balance_trick_flat_penalty(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    flatness_penalty: float = 1.0,
+) -> torch.Tensor:
+    """Penalize flat (quadruped) orientation. Returns values in [0.0, 1.0] — apply with a negative weight.
+
+    Flatness is 1 - uprightness, where uprightness = |projected_gravity_b.x|.
+    Peaks at 1.0 when the body is horizontal and is 0.0 when pitched 90° upright.
+    """
+    asset = env.scene[asset_cfg.name]
+    uprightness = asset.data.projected_gravity_b[:, 0].abs()
+    return (1.0 - uprightness) * flatness_penalty
 
 
 def feet_air_time_positive_biped(env, command_name: str, threshold: float, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
