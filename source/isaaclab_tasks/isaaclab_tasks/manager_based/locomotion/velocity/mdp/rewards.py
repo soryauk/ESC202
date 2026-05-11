@@ -105,6 +105,44 @@ def balance_trick_penalty(
     return penalty
 
 
+def front_feet_contact_penalty(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+    """Penalize ground contact on the front feet (LF, RF).
+
+    Returns values in [0.0, 2.0] — apply with a negative weight externally.
+    body_ids order follows alphabetical match of ".*FOOT": LF=0, LH=1, RF=2, RH=3.
+    Each front foot in contact adds 1.0.
+    """
+    contact_sensor = env.scene.sensors[sensor_cfg.name]
+    assert isinstance(contact_sensor, ContactSensor)
+    body_ids = sensor_cfg.body_ids
+    assert body_ids is not None
+    net_forces_w = contact_sensor.data.net_forces_w
+    assert net_forces_w is not None
+    contact = net_forces_w[:, body_ids, :].norm(dim=-1) > 1.0
+    return contact[:, [0, 2]].sum(dim=1).float()
+
+
+def front_feet_height_reward(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg,
+    threshold: float = 1.5,
+) -> torch.Tensor:
+    """Reward height of the front feet, capped at threshold per foot.
+
+    Pass asset_cfg with body_names matching only the front feet (e.g. '.*F_FOOT').
+    Each foot's world-frame Z is clamped to [0, threshold] before summing,
+    so lifting a foot above threshold gives no extra reward. Max = 2 * threshold.
+    """
+    asset = env.scene[asset_cfg.name]
+    body_ids = asset_cfg.body_ids
+    assert body_ids is not None
+    heights = asset.data.body_pos_w[:, body_ids, 2].clamp(min=0.0, max=threshold)
+    return heights.sum(dim=1)
+
+
 def limb_contact_penalty(
     env: ManagerBasedRLEnv,
     sensor_cfg: SceneEntityCfg,
@@ -146,9 +184,12 @@ def limb_contact_penalty(
                 shoulder_contact = shoulder_sensor.data.net_forces_w[:, shoulder_body_ids, :].norm(dim=-1) > 1.0
                 penalty += shoulder_contact.sum(dim=1).float() * shoulder_contact_penalty
 
-    air_time = contact_sensor.data.current_air_time[:, body_ids]
-    just_lifted = ~contact & (air_time < env.step_dt)
-    penalty += just_lifted.any(dim=1).float() * leg_switch_penalty
+    # body_ids order follows alphabetical match of ".*FOOT": LF=0, LH=1, RF=2, RH=3.
+    # Only front feet (LF, RF) liftoffs are penalized; hind feet are free to hop.
+    # air_time = contact_sensor.data.current_air_time[:, body_ids]
+    # just_lifted = ~contact & (air_time < env.step_dt)
+    # front_just_lifted = just_lifted[:, [0, 2]].any(dim=1)
+    # penalty += front_just_lifted.float() * leg_switch_penalty
 
     return penalty
 
@@ -208,14 +249,15 @@ def balance_trick_flat_penalty(
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     flatness_penalty: float = 1.0,
 ) -> torch.Tensor:
-    """Penalize flat (quadruped) orientation. Returns values in [0.0, 1.0] — apply with a negative weight.
+    """Penalize non-head-up orientation. Apply with a negative weight.
 
-    Flatness is 1 - uprightness, where uprightness = |projected_gravity_b.x|.
-    Peaks at 1.0 when the body is horizontal and is 0.0 when pitched 90° upright.
+    Uses signed projected_gravity_b[:, 0]. With body X = forward (head direction),
+    proj_grav_b[0] = -1 when head is up, 0 when horizontal, +1 when head is down.
+    Penalty = (1 + proj_grav_b[0]).clamp(min=0): 0 at head-up biped, 1 at horizontal,
+    2 at head-down face-plant.
     """
     asset = env.scene[asset_cfg.name]
-    uprightness = asset.data.projected_gravity_b[:, 0].abs()
-    return (1.0 - uprightness) * flatness_penalty
+    return (1.0 + asset.data.projected_gravity_b[:, 0]).clamp(min=0.0) * flatness_penalty
 
 
 def feet_air_time_positive_biped(env, command_name: str, threshold: float, sensor_cfg: SceneEntityCfg) -> torch.Tensor:

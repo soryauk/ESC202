@@ -263,6 +263,7 @@ class RewardsCfg:
     dof_pos_limits = RewTerm(func=mdp.joint_pos_limits, weight=0.0)
     feet_biped_balance_air_time: RewTerm | None = None # ESC202
     balance_trick_penalty: RewTerm | None = None # ESC202
+    front_feet_contact_penalty: RewTerm | None = None # ESC202
     limb_contact_penalty: RewTerm | None = None # ESC202
     balance_trick_tilt_reward: RewTerm | None = None # ESC202
     front_feet_height: RewTerm | None = None # ESC202
@@ -270,6 +271,7 @@ class RewardsCfg:
     track_biped_lin_vel: RewTerm | None = None # ESC202
     track_biped_ang_vel: RewTerm | None = None # ESC202
     base_height: RewTerm | None = None # ESC202
+    is_alive: RewTerm | None = None # ESC202
 
 
 @configclass

@@ -6,14 +6,16 @@
 import math
 
 from isaaclab.managers.scene_entity_cfg import SceneEntityCfg
+from isaaclab.envs.mdp import is_alive
 from isaaclab.utils import configclass
-from isaaclab_contrib import mdp
 from isaaclab_tasks.manager_based.locomotion.velocity.mdp.commands import (
     BipedBalanceVelocityCommandCfg,
 )
 from isaaclab_tasks.manager_based.locomotion.velocity.mdp.rewards import (
     #feet_biped_balance_air_time,
     balance_trick_penalty,
+    front_feet_contact_penalty,
+    front_feet_height_reward,
     limb_contact_penalty,
     balance_trick_tilt_reward,
     balance_trick_flat_penalty,
@@ -43,17 +45,17 @@ class AnymalDFlatBipedBalanceEnvCfg(AnymalDRoughEnvCfg):
         self.rewards.track_lin_vel_xy_exp.weight = 0.0
         self.rewards.track_ang_vel_z_exp.weight = 0.0
         
-        self.rewards.balance_trick_penalty = RewTerm(
-            func=balance_trick_penalty,
-            weight=-4.0,
-            params={
-                "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*FOOT"),
-            },
-        )
+        # self.rewards.balance_trick_penalty = RewTerm(
+        #     func=balance_trick_penalty,
+        #     weight=-4.0,
+        #     params={
+        #         "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*FOOT"),
+        #     },
+        # )
 
         self.rewards.limb_contact_penalty = RewTerm(
             func=limb_contact_penalty,
-            weight=-5.0,
+            weight=-2.0,
             params={
                 "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*FOOT"),
                 "knee_sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*SHANK"),
@@ -61,31 +63,48 @@ class AnymalDFlatBipedBalanceEnvCfg(AnymalDRoughEnvCfg):
             },
         )
 
-        self.rewards.balance_trick_tilt_reward = RewTerm(
-            func=balance_trick_tilt_reward,
-            weight=1.0,
+        self.rewards.front_feet_contact_penalty = RewTerm(
+            func=front_feet_contact_penalty,
+            weight=-2.0,
             params={
                 "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*FOOT"),
-                "asset_cfg": SceneEntityCfg("robot"),
             },
         )
 
+        self.rewards.front_feet_height = RewTerm(
+            func=front_feet_height_reward,
+            weight=1.0,
+            params={
+                "asset_cfg": SceneEntityCfg("robot", body_names=".*F_HIP"),
+                "threshold": 1.5,
+            },
+        )
+
+        # self.rewards.balance_trick_tilt_reward = RewTerm(
+        #     func=balance_trick_tilt_reward,
+        #     weight=1.0,
+        #     params={
+        #         "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*FOOT"),
+        #         "asset_cfg": SceneEntityCfg("robot"),
+        #     },
+        # )
+
         self.rewards.balance_trick_flat_penalty = RewTerm(
             func=balance_trick_flat_penalty,
-            weight=-1.0,
+            weight=-2.0,
             params={
                 "asset_cfg": SceneEntityCfg("robot"),
             },
         )
         
-        self.rewards.rear_feet_hop = RewTerm(
-            func=rear_feet_hop,
-            weight=1.0,
-            params={
-                "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*H_FOOT"),
-                "threshold": 0.25,
-            },
-        )
+        # self.rewards.rear_feet_hop = RewTerm(
+        #     func=rear_feet_hop,
+        #     weight=1.0,
+        #     params={
+        #         "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*H_FOOT"),
+        #         "threshold": 0.1,
+        #     },
+        # )
 
         self.rewards.track_biped_lin_vel = RewTerm(
             func=track_biped_lin_vel_exp,
@@ -98,6 +117,8 @@ class AnymalDFlatBipedBalanceEnvCfg(AnymalDRoughEnvCfg):
             weight=0.5,
             params={"command_name": "base_velocity", "std": math.sqrt(0.25)},
         )
+
+        self.rewards.is_alive = RewTerm(func=is_alive, weight=0.5)
 
         # replace the default UniformVelocityCommand with the biped-aware version
         self.commands.base_velocity = BipedBalanceVelocityCommandCfg(
