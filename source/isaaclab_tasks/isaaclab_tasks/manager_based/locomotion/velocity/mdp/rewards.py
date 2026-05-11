@@ -65,12 +65,10 @@ def feet_biped_balance_air_time(
     reward = is_contact_mask_more_than_two_feet
     return reward
 
-def balance_trick_penalty(
+
+def balance_trick_penalty( # change so it's only above or under 0 cannot be minus and plus
     env: ManagerBasedRLEnv,
     sensor_cfg: SceneEntityCfg,
-    knee_sensor_cfg: SceneEntityCfg | None = None,
-    knee_contact_penalty: float = 1.0,
-    leg_switch_penalty: float = 1.0,
 ) -> torch.Tensor:
     """Penalize foot contact patterns that are not a valid hind-two-foot biped balance.
 
@@ -80,13 +78,13 @@ def balance_trick_penalty(
        1.0: exactly one foot in contact
        1.5: three feet in contact
        2.0: four feet or no contact
-      +knee_contact_penalty per knee touching the ground
-      +leg_switch_penalty  once on the step any foot first lifts off
     """
+    
     contact_sensor = env.scene.sensors[sensor_cfg.name]
     assert isinstance(contact_sensor, ContactSensor)
-    assert sensor_cfg.body_ids is not None
-    contact = contact_sensor.data.net_forces_w[:, sensor_cfg.body_ids, :].norm(dim=-1) > 1.0
+    body_ids = sensor_cfg.body_ids
+    assert body_ids is not None
+    contact = contact_sensor.data.net_forces_w[:, body_ids, :].norm(dim=-1) > 1.0
 
     # body_ids order follows alphabetical match of ".*FOOT": LF=0, LH=1, RF=2, RH=3
     lh = contact[:, 1]
@@ -102,14 +100,51 @@ def balance_trick_penalty(
     penalty[two_feet & ~perfect] = 0.5
     penalty[perfect]             = -1.0
 
-    if knee_sensor_cfg is not None and knee_sensor_cfg.body_ids is not None:
-        knee_body_ids = knee_sensor_cfg.body_ids
-        knee_sensor = env.scene.sensors[knee_sensor_cfg.name]
-        if isinstance(knee_sensor, ContactSensor):
-            knee_contact = knee_sensor.data.net_forces_w[:, knee_body_ids, :].norm(dim=-1) > 1.0
-            penalty += knee_contact.sum(dim=1).float() * knee_contact_penalty
+    return penalty
 
-    air_time = contact_sensor.data.current_air_time[:, sensor_cfg.body_ids]
+
+def limb_contact_penalty(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+    knee_sensor_cfg: SceneEntityCfg | None = None,
+    knee_contact_penalty: float = 1.0,
+    shoulder_sensor_cfg: SceneEntityCfg | None = None,
+    shoulder_contact_penalty: float = 1.0,
+    leg_switch_penalty: float = 1.0,
+) -> torch.Tensor:
+    """Penalize the agent for leaning on knees/shoulders and for switching stance foot.
+
+    Returns a positive penalty value — use with a negative reward weight.
+
+      +knee_contact_penalty     per knee (shank) touching the ground
+      +shoulder_contact_penalty per shoulder (hip) touching the ground
+      +leg_switch_penalty       once per step any foot first lifts off
+    """
+    contact_sensor = env.scene.sensors[sensor_cfg.name]
+    assert isinstance(contact_sensor, ContactSensor)
+    body_ids = sensor_cfg.body_ids
+    assert body_ids is not None
+    contact = contact_sensor.data.net_forces_w[:, body_ids, :].norm(dim=-1) > 1.0
+
+    penalty = torch.zeros(env.num_envs, device=env.device)
+
+    if knee_sensor_cfg is not None:
+        knee_body_ids = knee_sensor_cfg.body_ids
+        if knee_body_ids is not None:
+            knee_sensor = env.scene.sensors[knee_sensor_cfg.name]
+            if isinstance(knee_sensor, ContactSensor) and knee_sensor.data.net_forces_w is not None:
+                knee_contact = knee_sensor.data.net_forces_w[:, knee_body_ids, :].norm(dim=-1) > 1.0
+                penalty += knee_contact.sum(dim=1).float() * knee_contact_penalty
+
+    if shoulder_sensor_cfg is not None:
+        shoulder_body_ids = shoulder_sensor_cfg.body_ids
+        if shoulder_body_ids is not None:
+            shoulder_sensor = env.scene.sensors[shoulder_sensor_cfg.name]
+            if isinstance(shoulder_sensor, ContactSensor) and shoulder_sensor.data.net_forces_w is not None:
+                shoulder_contact = shoulder_sensor.data.net_forces_w[:, shoulder_body_ids, :].norm(dim=-1) > 1.0
+                penalty += shoulder_contact.sum(dim=1).float() * shoulder_contact_penalty
+
+    air_time = contact_sensor.data.current_air_time[:, body_ids]
     just_lifted = ~contact & (air_time < env.step_dt)
     penalty += just_lifted.any(dim=1).float() * leg_switch_penalty
 
@@ -148,6 +183,7 @@ def balance_trick_tilt_reward(
     reward = (1.0 - flatness) * upright_stance_reward * perfect.float()
     reward -= flatness * flatness_penalty
     return reward
+
 
 def feet_air_time_positive_biped(env, command_name: str, threshold: float, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     """Reward long steps taken by the feet for bipeds.
@@ -237,52 +273,38 @@ def rear_feet_hop(
     return torch.sum((last_air_time - threshold) * first_contact, dim=1)
 
 
-    """Penalize foot contact patterns that are not a valid two-foot biped balance.
-
-    Reward levels (before weight multiplication):
-      -1.0: exactly two feet, non-diagonal pair  (perfect — positive signal)
-       0.5: exactly two feet, diagonal pair       (wrong combo)
-       1.0: exactly one foot in contact
-       1.5: three feet in contact
-       2.0: four feet or no contact
-      +knee_contact_penalty per knee touching the ground (added on top)
-    """
-
-# ESC202 balance trick penalty function
-"""def balance_trick_penalty(
+def track_biped_lin_vel_exp(
     env: ManagerBasedRLEnv,
-    sensor_cfg: SceneEntityCfg,
-    knee_sensor_cfg: SceneEntityCfg | None = None,
-    knee_contact_penalty: float = 1.0,
+    std: float,
+    command_name: str,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
 ) -> torch.Tensor:
+    """Track linear velocity commands for an upright biped (body pitched 90°).
 
-    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
-    # 1.0 N threshold: detects any contact vs. fully airborne
-    contact = contact_sensor.data.net_forces_w[:, sensor_cfg.body_ids, :].norm(dim=-1) > 1.0
+    Reads command[:, 0] = lin_vel_z (body Z, forward/backward) and
+         command[:, 1] = lin_vel_y (body Y, sideways)
+    and compares against root_lin_vel_b[:, [2, 1]] (body Z and Y velocities).
+    """
+    asset = env.scene[asset_cfg.name]
+    command = env.command_manager.get_command(command_name)
+    vel_error = torch.sum(
+        torch.square(command[:, :2] - asset.data.root_lin_vel_b[:, [2, 1]]), dim=1
+    )
+    return torch.exp(-vel_error / std**2)
 
-    # body_ids order follows alphabetical match of ".*FOOT": LF, LH, RF, RH
-    lf = contact[:, 0]
-    lh = contact[:, 1]
-    rf = contact[:, 2]
-    rh = contact[:, 3]
 
-    num_contact = contact.sum(dim=1).float()
-    diagonal    = (lf & rh) | (lh & rf)
-    two_feet    = num_contact == 2
-    perfect     = two_feet & ~diagonal
+def track_biped_ang_vel_exp(
+    env: ManagerBasedRLEnv,
+    std: float,
+    command_name: str,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """Track angular velocity command for an upright biped (body pitched 90°).
 
-    penalty = torch.full_like(num_contact, 2.0)   # default: worst case
-    penalty[num_contact == 3]    = 1.5
-    penalty[num_contact == 1]    = 1.0
-    penalty[two_feet & diagonal] = 0.5
-    penalty[perfect]             = -1.0            # positive reward
-
-    if knee_sensor_cfg is not None and knee_sensor_cfg.body_ids is not None:
-        knee_body_ids = knee_sensor_cfg.body_ids
-        knee_sensor = env.scene.sensors[knee_sensor_cfg.name]
-        if isinstance(knee_sensor, ContactSensor):
-            knee_contact = knee_sensor.data.net_forces_w[:, knee_body_ids, :].norm(dim=-1) > 1.0
-            penalty += knee_contact.sum(dim=1).float() * knee_contact_penalty
-
-    return penalty
-"""
+    Reads command[:, 2] = ang_vel_x (around body X = world-Z yaw when upright)
+    and compares against root_ang_vel_b[:, 0] (body X angular velocity).
+    """
+    asset = env.scene[asset_cfg.name]
+    command = env.command_manager.get_command(command_name)
+    ang_vel_error = torch.square(command[:, 2] - asset.data.root_ang_vel_b[:, 0])
+    return torch.exp(-ang_vel_error / std**2)
