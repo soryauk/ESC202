@@ -45,25 +45,26 @@ def feet_air_time(
     reward *= torch.norm(env.command_manager.get_command(command_name)[:, :2], dim=1) > 0.1
     return reward
 
-def feet_biped_balance_air_time(
-    env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
-    """Reward long steps taken by the feet using L2-kernel.
+# redundant to balance_trick_penalty
+# def feet_biped_balance_air_time(
+#     env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
+#     """Reward long steps taken by the feet using L2-kernel.
 
-    This function rewards the agent for taking steps that are longer than a threshold. This helps ensure
-    that the robot lifts its feet off the ground and takes steps. The reward is computed as the sum of
-    the time for which the feet are in the air.
+#     This function rewards the agent for taking steps that are longer than a threshold. This helps ensure
+#     that the robot lifts its feet off the ground and takes steps. The reward is computed as the sum of
+#     the time for which the feet are in the air.
 
-    If the commands are small (i.e. the agent is not supposed to take a step), then the reward is zero.
-    """
-    # extract the used quantities (to enable type-hinting)
-    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
-    # compute the reward
-    is_contact_mask = contact_sensor.compute_first_contact(env.step_dt)[:, sensor_cfg.body_ids] > 0.0 # shape (num_envs, num_feet)
-    is_contact_mask_more_than_two_feet = is_contact_mask.sum(dim=1) > 2 # shape (num_envs,)
+#     If the commands are small (i.e. the agent is not supposed to take a step), then the reward is zero.
+#     """
+#     # extract the used quantities (to enable type-hinting)
+#     contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+#     # compute the reward
+#     is_contact_mask = contact_sensor.compute_first_contact(env.step_dt)[:, sensor_cfg.body_ids] > 0.0 # shape (num_envs, num_feet)
+#     is_contact_mask_more_than_two_feet = is_contact_mask.sum(dim=1) > 2 # shape (num_envs,)
    
-    # no reward for zero command
-    reward = is_contact_mask_more_than_two_feet
-    return reward
+#     # no reward for zero command
+#     reward = is_contact_mask_more_than_two_feet
+#     return reward
 
 
 def balance_trick_penalty(
@@ -154,18 +155,52 @@ def limb_contact_penalty(
 
 def balance_trick_tilt_reward(
     env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     upright_stance_reward: float = 1.0,
+    balance_time_threshold: float = 0.3,    # ESC202 von 2.0 auf 0.3
+    stillness_std: float = 1.0,
 ) -> torch.Tensor:
-    """Reward upright orientation. Returns values in [0.0, 1.0] — apply with a positive weight.
+    """Reward upright posture sustained on the two hind feet.
 
-    Uprightness is measured by how much gravity aligns with the body X axis:
-    when the body is pitched 90° (biped upright) gravity points along body X,
-    so |projected_gravity_b.x| ≈ 1; when the body is horizontal it ≈ 0.
+    Returns values in [0.0, 1.0] — apply with a positive weight.
+
+    Reward is the product of four terms, so the agent must hit *and hold* the
+    pose to earn it:
+      - uprightness:  |projected_gravity_b.x|, peaks at 1 when pitched 90°
+      - perfect gate: exactly LH+RH in contact (hind-feet biped stance)
+      - duration:     min(LH, RH) continuous contact time, ramped linearly to 1
+                      over balance_time_threshold seconds (lifting a hind foot
+                      resets it to 0)
+      - stillness:    exp(-|body_ang_vel|^2 / stillness_std^2), so toppling-over
+                      angular velocity kills the reward even mid-pose
     """
+    contact_sensor = env.scene.sensors[sensor_cfg.name]
+    assert isinstance(contact_sensor, ContactSensor)
+    body_ids = sensor_cfg.body_ids
+    assert body_ids is not None
+    net_forces_w = contact_sensor.data.net_forces_w
+    assert net_forces_w is not None
+    contact = net_forces_w[:, body_ids, :].norm(dim=-1) > 1.0
+
+    # body_ids order follows alphabetical match of ".*FOOT": LF=0, LH=1, RF=2, RH=3
+    lh = contact[:, 1]
+    rh = contact[:, 3]
+    num_contact = contact.sum(dim=1).float()
+    perfect = (num_contact == 2) & lh & rh
+
+    current_contact_time = contact_sensor.data.current_contact_time
+    assert current_contact_time is not None
+    contact_time = current_contact_time[:, body_ids]
+    hind_contact_time = torch.minimum(contact_time[:, 1], contact_time[:, 3])
+    duration = (hind_contact_time / balance_time_threshold).clamp(0.0, 1.0)
+
     asset = env.scene[asset_cfg.name]
     uprightness = asset.data.projected_gravity_b[:, 0].abs()
-    return uprightness * upright_stance_reward
+    ang_vel_sq = asset.data.root_ang_vel_b.square().sum(dim=-1)
+    stillness = torch.exp(-ang_vel_sq / stillness_std**2)
+
+    return uprightness * upright_stance_reward * perfect.float() * duration * stillness
 
 
 def balance_trick_flat_penalty(

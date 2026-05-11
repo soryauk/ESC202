@@ -8,11 +8,11 @@ import math
 from isaaclab.managers.scene_entity_cfg import SceneEntityCfg
 from isaaclab.utils import configclass
 from isaaclab_contrib import mdp
-from isaaclab_tasks.manager_based.locomotion.velocity.mdp.commands import (  # ESC202
+from isaaclab_tasks.manager_based.locomotion.velocity.mdp.commands import (
     BipedBalanceVelocityCommandCfg,
 )
-from isaaclab_tasks.manager_based.locomotion.velocity.mdp.rewards import (  # ESC202
-    feet_biped_balance_air_time,
+from isaaclab_tasks.manager_based.locomotion.velocity.mdp.rewards import (
+    #feet_biped_balance_air_time,
     balance_trick_penalty,
     limb_contact_penalty,
     balance_trick_tilt_reward,
@@ -45,7 +45,7 @@ class AnymalDFlatBipedBalanceEnvCfg(AnymalDRoughEnvCfg):
         
         self.rewards.balance_trick_penalty = RewTerm(
             func=balance_trick_penalty,
-            weight=-1.0,
+            weight=-4.0,
             params={
                 "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*FOOT"),
             },
@@ -65,6 +65,7 @@ class AnymalDFlatBipedBalanceEnvCfg(AnymalDRoughEnvCfg):
             func=balance_trick_tilt_reward,
             weight=1.0,
             params={
+                "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*FOOT"),
                 "asset_cfg": SceneEntityCfg("robot"),
             },
         )
