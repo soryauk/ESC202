@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import MISSING
 from typing import TYPE_CHECKING
@@ -154,3 +155,75 @@ class BipedBalanceVelocityCommandCfg(UniformVelocityCommandCfg):
         """Range for the heading command (target angle of body Z projected to world XY). rad."""
 
     ranges: Ranges = MISSING
+
+
+class BipedBalanceDemoCommand(BipedBalanceVelocityCommand):
+    """Scripted velocity command for an upright biped: drive a circle, then a square.
+
+    Phase 1 (circle): constant forward velocity + constant yaw rate.
+    Phase 2 (square): four sides of (straight, in-place quarter turn).
+    After the schedule completes the command is held at zero.
+    """
+
+    cfg: BipedBalanceDemoCommandCfg
+
+    def _resample_command(self, env_ids: Sequence[int]):
+        # commands are scripted from sim time; ignore random resampling
+        self.vel_command_b[env_ids, :] = 0.0
+        self.is_heading_env[env_ids] = False
+        self.is_standing_env[env_ids] = False
+
+    def _update_command(self):
+        t = self._env.episode_length_buf.float() * self._env.step_dt
+
+        circle_end = self.cfg.circle_duration
+        side = self.cfg.square_side_duration
+        turn = self.cfg.square_turn_duration
+        leg = side + turn
+        square_end = circle_end + 4.0 * leg
+
+        lin_z = torch.zeros_like(t)
+        lin_y = torch.zeros_like(t)
+        ang_x = torch.zeros_like(t)
+
+        in_circle = t < circle_end
+        lin_z = torch.where(in_circle, torch.full_like(t, self.cfg.circle_lin_vel), lin_z)
+        ang_x = torch.where(in_circle, torch.full_like(t, self.cfg.circle_ang_vel), ang_x)
+
+        in_square = (t >= circle_end) & (t < square_end)
+        if in_square.any():
+            t_sq = (t - circle_end) % leg
+            straight = in_square & (t_sq < side)
+            turning = in_square & (t_sq >= side)
+            turn_rate = (math.pi / 2.0) / turn
+            lin_z = torch.where(straight, torch.full_like(t, self.cfg.square_lin_vel), lin_z)
+            ang_x = torch.where(turning, torch.full_like(t, turn_rate), ang_x)
+
+        self.vel_command_b[:, 0] = lin_z
+        self.vel_command_b[:, 1] = lin_y
+        self.vel_command_b[:, 2] = ang_x
+
+
+@configclass
+class BipedBalanceDemoCommandCfg(BipedBalanceVelocityCommandCfg):
+    """Configuration for :class:`BipedBalanceDemoCommand`."""
+
+    class_type: type = BipedBalanceDemoCommand
+
+    circle_duration: float = 8.0
+    """Seconds to drive the circle phase."""
+
+    circle_lin_vel: float = 0.4
+    """Forward (body-Z) velocity during the circle phase. m/s."""
+
+    circle_ang_vel: float = 0.4
+    """Yaw rate (body-X angular velocity) during the circle phase. rad/s."""
+
+    square_side_duration: float = 3.0
+    """Seconds spent walking straight on each side of the square."""
+
+    square_turn_duration: float = 1.5
+    """Seconds spent rotating in place between sides (one quarter turn)."""
+
+    square_lin_vel: float = 0.4
+    """Forward velocity during the straight segments of the square. m/s."""

@@ -34,6 +34,9 @@ class AnymalDFlatBipedBalanceEnvCfg(AnymalDRoughEnvCfg):
         # post init of parent
         super().__post_init__()
 
+        # higher-resolution viewport for recorded videos
+        self.viewer.resolution = (2560, 1440)
+
         # override rewards
         self.rewards.lin_vel_z_l2.weight = 0.0
         self.rewards.ang_vel_xy_l2.weight = 0.0
